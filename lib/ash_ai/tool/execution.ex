@@ -25,6 +25,7 @@ defmodule AshAi.Tool.Execution do
       :filterable_fields,
       :sortable_fields,
       :aggregatable_fields,
+      :action_parameters,
       encode?: true,
       load_strict?: false
     ]
@@ -82,6 +83,7 @@ defmodule AshAi.Tool.Execution do
         filterable_fields: tool.filterable_fields,
         sortable_fields: tool.sortable_fields,
         aggregatable_fields: tool.aggregatable_fields,
+        action_parameters: tool.action_parameters,
         encode?: Keyword.get(run_opts, :encode?, true)
       }
 
@@ -128,10 +130,11 @@ defmodule AshAi.Tool.Execution do
   defp serialize_opts(ctx), do: [load: ctx.load, select: ctx.select]
 
   defp run_read(resource, action, arguments, input, opts, nil, ctx) do
+    ensure_allowed_action_parameters!(ctx.action_parameters, action.pagination, arguments)
     ensure_allowed_fields!(ctx.filterable_fields, filter_fields(arguments["filter"]), "filter on")
-    ensure_allowed_fields!(ctx.sortable_fields, sort_fields(arguments["sort"]), "sort on")
 
     sort = build_sort(arguments["sort"])
+    ensure_allowed_fields!(ctx.sortable_fields, sort_fields(arguments["sort"]), "sort on")
     limit = build_limit(arguments["limit"], action.pagination)
 
     query =
@@ -168,17 +171,25 @@ defmodule AshAi.Tool.Execution do
     |> serialize_record(resource, ctx)
   end
 
+  defp build_sort(nil), do: ""
+
   defp build_sort(sort) when is_list(sort) do
-    sort
-    |> Enum.map_join(",", fn map ->
-      case map["direction"] || "asc" do
-        "asc" -> map["field"]
-        "desc" -> "-#{map["field"]}"
+    Enum.map_join(sort, ",", fn entry ->
+      with %{"field" => field} when is_binary(field) <- entry,
+           direction when direction in [nil, "asc", "desc"] <- Map.get(entry, "direction") do
+        if direction == "desc", do: "-#{field}", else: field
+      else
+        _ ->
+          throw(
+            {:tool_error,
+             "Parameter `sort` entries must include a `field` string and optional `direction` of `asc` or `desc`."}
+          )
       end
     end)
   end
 
-  defp build_sort(_), do: ""
+  defp build_sort(_sort),
+    do: throw({:tool_error, "Parameter `sort` must be a list of sort objects."})
 
   # A tool's `filterable_fields`, `sortable_fields` and `aggregatable_fields` narrow
   # what its schema offers; requests naming any other field are refused rather
@@ -197,6 +208,60 @@ defmodule AshAi.Tool.Execution do
           {:tool_error,
            "Cannot #{use} `#{field}`. Allowed fields: #{Enum.join(allowed_names, ", ")}"}
         )
+    end
+  end
+
+  defp ensure_allowed_action_parameters!(nil, _pagination, _arguments), do: :ok
+
+  defp ensure_allowed_action_parameters!(action_parameters, pagination, arguments) do
+    {allowed_result_types, allowed_params} =
+      AshAi.Tool.normalize_action_parameters(action_parameters)
+
+    # Paginated actions always expose their page controls (`pagination_properties/1`
+    # merges them after `Map.take`), so `:offset` stays allowed when offset
+    # pagination is enabled.
+    effective_allowed_params =
+      if match?(%Ash.Resource.Actions.Read.Pagination{offset?: true}, pagination) do
+        [:offset | allowed_params]
+      else
+        allowed_params
+      end
+
+    Enum.each([:filter, :sort, :limit, :offset], fn param ->
+      if param not in effective_allowed_params and not is_nil(arguments[Atom.to_string(param)]) do
+        throw({:tool_error, "Parameter `#{param}` is not allowed for this tool."})
+      end
+    end)
+
+    case arguments["result_type"] do
+      nil ->
+        :ok
+
+      "run_query" ->
+        :ok
+
+      "count" ->
+        allowed_result_type!(:count, allowed_result_types)
+
+      "exists" ->
+        allowed_result_type!(:exists, allowed_result_types)
+
+      %{"aggregate" => _} ->
+        allowed_result_type!(:aggregate, allowed_result_types)
+
+      _unrecognized ->
+        :ok
+    end
+  end
+
+  defp allowed_result_type!(type, allowed_result_types) do
+    if type in allowed_result_types do
+      :ok
+    else
+      throw(
+        {:tool_error,
+         "Cannot use result_type `#{type}`. Allowed result types: #{Enum.join(allowed_result_types, ", ")}"}
+      )
     end
   end
 
@@ -330,8 +395,8 @@ defmodule AshAi.Tool.Execution do
     Ash.Query.filter_input(query, normalize_condition(filter))
   end
 
-  defp apply_filter(query, input) do
-    Ash.Query.add_error(query, "Invalid filter condition: #{Jason.encode!(input)}")
+  defp apply_filter(_query, _input) do
+    throw({:tool_error, "Parameter `filter` must be a filter object or list of filter objects."})
   end
 
   defp normalize_condition(%{"field" => field, "operator" => op, "value" => value}),
@@ -415,23 +480,28 @@ defmodule AshAi.Tool.Execution do
     resource = query.resource
 
     if aggregate_kind not in ["min", "max", "sum", "avg", "count"] do
-      raise "invalid aggregate function"
+      throw(
+        {:tool_error,
+         "result_type.aggregate: must be one of \"min\", \"max\", \"sum\", \"avg\", or \"count\"."}
+      )
     end
 
-    if !aggregate["field"] do
-      raise "missing field argument"
+    field_name = aggregate["field"]
+
+    if !is_binary(field_name) or field_name == "" do
+      throw({:tool_error, "result_type.field: a field name is required for aggregates."})
     end
 
-    ensure_allowed_fields!(ctx.aggregatable_fields, [aggregate["field"]], "aggregate")
+    ensure_allowed_fields!(ctx.aggregatable_fields, [field_name], "aggregate")
 
-    field = Ash.Resource.Info.field(resource, aggregate["field"])
+    field = Ash.Resource.Info.field(resource, field_name)
 
     if !field || !field.public? do
-      raise "no such field"
+      throw({:tool_error, "result_type.field: no such field: #{field_name}"})
     end
 
     aggregate_kind = String.to_existing_atom(aggregate_kind)
-    {field_type, field_constraints} = lookup_field_type(resource, aggregate["field"])
+    {field_type, field_constraints} = lookup_field_type(resource, field_name)
 
     {:ok, aggregate_type, aggregate_constraints} =
       Ash.Query.Aggregate.kind_to_type(aggregate_kind, field_type, field_constraints)
