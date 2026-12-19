@@ -222,6 +222,32 @@ defmodule AshAi do
     defp eligible_query_field?(field, :sortable_fields), do: field.sortable?
     defp eligible_query_field?(_field, :aggregatable_fields), do: true
 
+    @all_result_types [:run_query, :count, :exists, :aggregate]
+
+    @doc false
+    # `action_parameters` may carry `result_type: [...]` to restrict offered
+    # result types, or `:result_type` for all of them. Omitting `:result_type`
+    # keeps `:run_query` only, which is always allowed.
+    def normalize_action_parameters(nil), do: {@all_result_types, nil}
+
+    def normalize_action_parameters(action_parameters) do
+      case List.keyfind(action_parameters, :result_type, 0) do
+        {:result_type, types} ->
+          {Enum.uniq([:run_query | types]),
+           Enum.map(action_parameters, fn
+             {:result_type, _types} -> :result_type
+             other -> other
+           end)}
+
+        nil ->
+          if :result_type in action_parameters do
+            {@all_result_types, action_parameters}
+          else
+            {[:run_query], action_parameters}
+          end
+      end
+    end
+
     defp resource_module(resource) when is_atom(resource), do: resource
 
     defp resource_module(dsl_state),
@@ -518,6 +544,25 @@ defmodule AshAi do
             IO.puts("Completed tool: \#{event.tool_name}")
           end
           ```
+
+          The callback can also change what the model sees, for example to validate or
+          redact a result before it reaches the model, by returning:
+          - `{:replace, result}` - use `result` (`{:ok, content, raw}` or `{:error, message}`)
+            instead of the tool's result
+          - `{:reject, message}` - send `{:error, message}` to the model instead; the loop
+            continues, so the model learns why the result was withheld
+
+          Any other return value leaves the result unchanged. See `AshAi.ToolEndEvent`.
+
+          ```
+          on_tool_end: fn
+            %AshAi.ToolEndEvent{tool_name: "read_secrets", result: {:ok, _, _}} ->
+              {:reject, "This result is not available to the assistant."}
+
+            _event ->
+              :ok
+          end
+          ```
           """
         ],
         strict: [
@@ -593,6 +638,15 @@ defmodule AshAi do
           (`%{id: id, name: name, arguments: args}`) and the tool context, and returns
           `:ok`, `{:deny, reason}`, or `:ask`. `:ask` stops the loop with
           `status: :awaiting_approval`. See "Approvals" in `AshAi.ToolLoop`.
+          """
+        ],
+        queued_messages: [
+          type: {:fun, 0},
+          doc: """
+          Called after each round of tool calls, before the next request: returns
+          messages to add to the conversation (for example, what a user sent while the
+          loop was working), which the model sees in that request. Return `[]` for none.
+          See "Queued messages" in `AshAi.ToolLoop`.
           """
         ],
         approvals: [

@@ -71,8 +71,15 @@ if Code.ensure_loaded?(ReqLLM) do
     - `:tools` - `false`, `true`, or a list of tool names to allow tool-calling in the action.
     - `:extra_tools` - Additional arbitrary `ReqLLM.Tool`s to expose during tool-calling.
     - `:max_iterations` - Maximum tool-loop iterations. Defaults to `:infinity` for prompt actions.
+    - `:approve_tool_call` - Decides each tool call before it runs, as in `AshAi.ToolLoop`:
+      return `:ok` or `{:deny, reason}` (a prompt action can't wait for approval, so `:ask`
+      is treated as a denial). Lets actions share one set of tools, and so one cached
+      prompt prefix, while each allows only some of them.
     - `:verbose?` - When true, logs tool-loop lifecycle events with `Logger.debug/1`.
     - `:response_schema` - A JSON Schema for the result, or a function returning one. See below.
+    - `:schema_in_loop` - When tools are used, ask for the result's format on every
+      request of the tool loop, so its last message is the result. Defaults to `true`;
+      applies to Anthropic and OpenAI models with JSON Schema support. See below.
     - `:cast_response` - A function turning the model's response into the return type. See below.
 
     ## Dynamic response schemas
@@ -126,6 +133,25 @@ if Code.ensure_loaded?(ReqLLM) do
       )
     end
     ```
+
+    ## The result's format in the tool loop
+
+    A prompt action that uses tools asks for the result's format on every request of its
+    tool loop (ReqLLM's `output:` option, sent alongside the tools). The model calls
+    tools as usual and its last message is the result, so no further request is needed.
+
+    The alternative is a separate structured-output request after the loop. That
+    request changes the output format, which Anthropic's prompt cache treats as a new
+    prompt, so the whole conversation is sent again at full price, and the model
+    answers twice.
+
+    This needs a provider that accepts a response format together with tools: Anthropic,
+    and OpenAI models with JSON Schema support. Elsewhere, or when the last message isn't
+    the result, the result is asked for in a separate request.
+
+    On Anthropic, the model writes nothing but the result: text between tool calls is
+    left out (thinking is unaffected). Pass `schema_in_loop: false` to always use the
+    separate request instead.
 
     ## Model metadata
 
@@ -204,14 +230,16 @@ if Code.ensure_loaded?(ReqLLM) do
            flow_state =
              build_flow_state(initial_context, model, req_llm_module, req_llm_opts, context, opts),
            {:ok, flow_state} <- apply_flow_customizations(flow_state, context, opts),
-           {:ok, final_context, loop_usage} <- maybe_run_tools(flow_state, input, opts),
+           {:ok, final_context, loop_usage, answer} <-
+             maybe_run_tools(flow_state, schema, input, opts),
            {:ok, generated} <-
-             flow_state.req_llm.generate_object(
-               flow_state.model,
-               final_context,
-               schema,
-               flow_state.req_llm_opts
-             ),
+             answer ||
+               flow_state.req_llm.generate_object(
+                 flow_state.model,
+                 final_context,
+                 schema,
+                 flow_state.req_llm_opts
+               ),
            {:ok, result, response} <- extract_generated(generated),
            {:ok, result} <- apply_cast_response(unwrap_result(result), input, opts, context) do
         # `cast_result/3` returns a bare `:ok` for actions without a return type.
@@ -347,14 +375,23 @@ if Code.ensure_loaded?(ReqLLM) do
       )
     end
 
-    defp maybe_run_tools(flow_state, input, opts) do
+    defp maybe_run_tools(flow_state, schema, input, opts) do
       if should_run_tool_loop?(flow_state) do
-        case prompt_loop_opts(flow_state.tool_selection, input, flow_state, opts) do
+        {schema_in_loop?, loop_state} = maybe_put_schema_in_loop(flow_state, schema, opts)
+
+        case prompt_loop_opts(loop_state.tool_selection, input, loop_state, opts) do
           {:ok, loop_opts} ->
-            case AshAi.ToolLoop.run(flow_state.messages, loop_opts) do
-              {:ok, %AshAi.ToolLoop.Result{messages: messages, usage: usage}} ->
-                messages = ask_for_result(messages)
-                {:ok, ReqLLM.Context.new(messages), usage || %{}}
+            case AshAi.ToolLoop.run(loop_state.messages, loop_opts) do
+              {:ok, %AshAi.ToolLoop.Result{messages: messages, usage: usage} = result} ->
+                case schema_in_loop? && result_from_loop(result) do
+                  {:ok, object} ->
+                    answer = %{object: object, model: model_id(flow_state.model), usage: nil}
+                    {:ok, ReqLLM.Context.new(messages), usage || %{}, {:ok, answer}}
+
+                  _ ->
+                    messages = ask_for_result(messages)
+                    {:ok, ReqLLM.Context.new(messages), usage || %{}, nil}
+                end
 
               {:error, reason} ->
                 if flow_state.verbose? do
@@ -373,7 +410,60 @@ if Code.ensure_loaded?(ReqLLM) do
             {:error, error}
         end
       else
-        {:ok, ReqLLM.Context.new(flow_state.messages), %{}}
+        {:ok, ReqLLM.Context.new(flow_state.messages), %{}, nil}
+      end
+    end
+
+    # Each loop request asks for the result's format, so the loop's last message is the
+    # result. Only where ReqLLM sends the format alongside the tools; other providers
+    # force a `structured_output` tool call instead, which would keep the model from
+    # calling ours, so they keep the separate request.
+    defp maybe_put_schema_in_loop(flow_state, schema, opts) do
+      if Keyword.get(opts, :schema_in_loop, true) and format_with_tools?(flow_state.model) do
+        req_llm_opts =
+          Keyword.put(flow_state.req_llm_opts, :output, ReqLLM.Output.object(schema))
+
+        {true, %{flow_state | req_llm_opts: req_llm_opts}}
+      else
+        {false, flow_state}
+      end
+    end
+
+    defp format_with_tools?(model) do
+      case ReqLLM.model(model) do
+        {:ok, %{provider: :anthropic}} -> true
+        {:ok, %{provider: :openai} = model} -> ReqLLM.ModelHelpers.json_schema?(model)
+        _ -> false
+      end
+    end
+
+    # The loop's last message, when it's the result.
+    defp result_from_loop(%AshAi.ToolLoop.Result{status: :complete, final_text: text})
+         when is_binary(text) do
+      case Jason.decode(text) do
+        {:ok, %{"result" => _} = object} -> {:ok, object}
+        _ -> :error
+      end
+    end
+
+    defp result_from_loop(_result), do: :error
+
+    # Nothing waits for approval in a prompt action.
+    defp approve_tool_call(nil), do: nil
+
+    defp approve_tool_call(approve) when is_function(approve, 2) do
+      fn call, context ->
+        case approve.(call, context) do
+          :ask -> {:deny, "Not allowed here."}
+          decision -> decision
+        end
+      end
+    end
+
+    defp model_id(model) do
+      case ReqLLM.model(model) do
+        {:ok, %{id: id}} -> id
+        _ -> nil
       end
     end
 
@@ -442,6 +532,7 @@ if Code.ensure_loaded?(ReqLLM) do
           tools: tool_selection,
           extra_tools: flow_state.extra_tools
         ]
+        |> maybe_put_option(:approve_tool_call, approve_tool_call(opts[:approve_tool_call]))
         |> maybe_put_option(
           :on_tool_start,
           compose_callbacks(
