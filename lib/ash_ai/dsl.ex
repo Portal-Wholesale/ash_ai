@@ -157,6 +157,18 @@ defmodule AshAi.Dsl do
       doc:
         "The identity to use for update/destroy actions. Defaults to the primary key. Set to `false` to disable entirely."
     ],
+    identity_input: [
+      type: :keyword_list,
+      default: [],
+      doc:
+        "For update/destroy tools, the input name of each identity key that should not be called by the attribute's own name, e.g. `identity_input: [public_id: :location_public_id]`. The generated schema names the key so, and the tool reads the record's identity from it. Keys not listed keep their attribute name. Each key must be one of the tool's identity keys."
+    ],
+    include_nil_values?: [
+      type: :boolean,
+      default: false,
+      doc:
+        "Whether the tool's result keeps fields whose value is `nil` (as `null`), instead of leaving them out. Applies to the records a read, create, update or destroy tool returns (and their loaded relationships), and to resources a generic action returns."
+    ],
     read_action: [
       type: :atom,
       doc:

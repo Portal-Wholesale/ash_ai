@@ -53,6 +53,8 @@ defmodule AshAi do
       output_schema?: false,
       top_level_arguments?: false,
       load_strict?: false,
+      identity_input: [],
+      include_nil_values?: false,
       __spark_metadata__: nil
     ]
 
@@ -88,6 +90,39 @@ defmodule AshAi do
         do: true
 
     def has_meta?(_), do: false
+
+    @doc """
+    The input names of an update/destroy tool's identity keys, in key order, as
+    `{attribute, input_name}` pairs. A key listed in `identity_input` takes that
+    name; every other key keeps its attribute name.
+
+    Raises `ArgumentError` when `identity_input` names a key that is not one of the
+    tool's identity keys.
+    """
+    def identity_inputs(resource, identity, identity_input \\ []) do
+      keys = identity_keys(resource, identity)
+      identity_input = identity_input || []
+
+      case Enum.reject(Keyword.keys(identity_input), &(&1 in keys)) do
+        [] ->
+          inputs = Enum.map(keys, &{&1, Keyword.get(identity_input, &1, &1)})
+          names = Enum.map(inputs, &elem(&1, 1))
+
+          if :input in names or length(Enum.uniq(names)) != length(names) do
+            raise ArgumentError,
+                  "`identity_input` must give each identity key of #{inspect(resource)} " <>
+                    "its own name other than `input`, got #{inspect(names)}"
+          end
+
+          inputs
+
+        unknown ->
+          raise ArgumentError,
+                "`identity_input` names #{Enum.map_join(unknown, ", ", &inspect/1)}, " <>
+                  "which is not an identity key of #{inspect(resource)} " <>
+                  "(identity keys: #{Enum.map_join(keys, ", ", &inspect/1)})"
+      end
+    end
 
     @doc """
     Resolves the attribute keys used to address a record for update/destroy tools.

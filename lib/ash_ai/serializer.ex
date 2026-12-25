@@ -251,7 +251,7 @@ defmodule AshAi.Serializer do
               new_opts
             )
 
-          if not is_nil(value) or include_nil_values?(request, record) do
+          if not is_nil(value) or Keyword.get(opts, :include_nil_values?, false) do
             Map.put(acc, field.name, value)
           else
             acc
@@ -275,13 +275,6 @@ defmodule AshAi.Serializer do
         {field.type, field.constraints}
       end
     end
-  end
-
-  defp include_nil_values?(_request, %_resource{} = _record) do
-    # Before used AshJsonApi.Resource option,
-    # if not set defaulted to AshJsonApi.Domain :include_nil_values? option
-    # which defaulted to true, so leaving this false
-    false
   end
 
   defp only_primary_key?(resource, field) do
