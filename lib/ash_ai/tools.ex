@@ -28,7 +28,7 @@ defmodule AshAi.Tools do
   Delegates to `AshAi.Tool.Schema.for_tool/1`.
   """
   def parameter_schema(%Tool{} = tool, opts \\ []) do
-    strict? = Keyword.get(opts, :strict, true)
+    strict? = Keyword.get(opts, :strict, false)
     Schema.for_tool(tool, strict?: strict?)
   end
 
@@ -157,14 +157,10 @@ defmodule AshAi.Tools do
           |> ReqLLM.Tool.execute(arguments || %{})
           |> normalize_extra_tool_result()
 
-        if on_end = callbacks[:on_tool_end] do
-          on_end.(%ToolEndEvent{
-            tool_name: tool_name,
-            result: result
-          })
-        end
-
-        result
+        ToolEndEvent.apply_callback(callbacks[:on_tool_end], %ToolEndEvent{
+          tool_name: tool_name,
+          result: result
+        })
       end
     end
 

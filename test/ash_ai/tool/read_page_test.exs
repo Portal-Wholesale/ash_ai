@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshAi.Tool.ReadPageTest do
-  use ExUnit.Case, async: true
+  # Not async: a test here asserts nothing is logged, and captured logs include those of
+  # tests running alongside it.
+  use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
 
   alias __MODULE__.{
     BothResource,
@@ -152,6 +155,7 @@ defmodule AshAi.Tool.ReadPageTest do
       tool :read_capped, CappedResource, :read
 
       tool :read_both_restricted, BothResource, :read, action_parameters: [:filter, :limit]
+      tool :read_both_filter_only, BothResource, :read, action_parameters: [:filter]
       tool :read_plain_restricted, PlainResource, :read, action_parameters: [:filter, :limit]
     end
   end
@@ -192,6 +196,55 @@ defmodule AshAi.Tool.ReadPageTest do
       assert Map.has_key?(props, "offset")
       refute Map.has_key?(props, "after")
       refute Map.has_key?(props, "before")
+    end
+  end
+
+  describe "malformed client parameters" do
+    test "rejects malformed sort, filter, offset, and cursors", %{
+      registry: %{"read_both" => read}
+    } do
+      secret = "bad-read-secret"
+
+      for arguments <- [
+            %{"sort" => [%{"field" => "name", "direction" => secret}]},
+            %{"sort" => [%{"field" => "name", "direction" => false}]},
+            %{"sort" => [%{"field" => [secret]}]},
+            %{"sort" => [secret]},
+            %{"sort" => secret},
+            %{"filter" => secret},
+            %{"offset" => secret},
+            %{"after" => [secret]},
+            %{"before" => [secret]}
+          ] do
+        assert {{:error, error}, log} = with_log(fn -> read.(arguments, context()) end)
+
+        refute error =~ "unexpected error occurred"
+        refute error =~ secret
+        refute log =~ secret
+      end
+    end
+  end
+
+  describe "malformed aggregate result types" do
+    test "return tool errors that say what is wrong", %{registry: %{"read_plain" => read}} do
+      for {aggregate, message} <- [
+            {%{"aggregate" => "median", "field" => "name"},
+             "result_type.aggregate: must be one of"},
+            {%{"aggregate" => 5, "field" => "name"}, "result_type.aggregate: must be one of"},
+            {%{"aggregate" => "max"}, "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => ["name"]},
+             "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => 5},
+             "result_type.field: a field name is required"},
+            {%{"aggregate" => "max", "field" => "nope"}, "result_type.field: no such field: nope"}
+          ] do
+        assert {{:error, error}, log} =
+                 with_log(fn -> read.(%{"result_type" => aggregate}, context()) end)
+
+        assert error =~ message
+        refute error =~ "unexpected error occurred"
+        assert log == ""
+      end
     end
   end
 
@@ -394,6 +447,40 @@ defmodule AshAi.Tool.ReadPageTest do
 
       refute Map.has_key?(props, "offset")
       assert Map.has_key?(props, "limit")
+    end
+
+    test "action_parameters keeps offset and keyset cursors allowed while rejecting sort, limit, and disabled result types",
+         %{registry: registry} do
+      {:ok, json, %Ash.Page.Offset{}} =
+        registry["read_both_filter_only"].(
+          %{
+            "offset" => 1,
+            "filter" => %{"field" => "name", "operator" => "in", "value" => ["b", "c"]}
+          },
+          context()
+        )
+
+      assert length(Jason.decode!(json)["results"]) == 1
+
+      {:ok, first_json, %Ash.Page.Keyset{}} = registry["read_both_filter_only"].(%{}, context())
+      end_keyset = Jason.decode!(first_json)["end_keyset"]
+
+      {:ok, second_json, %Ash.Page.Keyset{}} =
+        registry["read_both_filter_only"].(%{"after" => end_keyset}, context())
+
+      assert length(Jason.decode!(second_json)["results"]) == 1
+
+      assert {:error, "Parameter `limit` is not allowed for this tool."} =
+               registry["read_both_filter_only"].(%{"limit" => 1}, context())
+
+      assert {:error, "Parameter `sort` is not allowed for this tool."} =
+               registry["read_both_filter_only"].(
+                 %{"sort" => [%{"field" => "name", "direction" => "asc"}]},
+                 context()
+               )
+
+      assert {:error, "Cannot use result_type `count`. Allowed result types: run_query"} =
+               registry["read_both_filter_only"].(%{"result_type" => "count"}, context())
     end
   end
 

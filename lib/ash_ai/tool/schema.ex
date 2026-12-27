@@ -273,27 +273,33 @@ defmodule AshAi.Tool.Schema do
 
   def make_strict_schema(schema), do: schema
 
+  @annotation_keywords ~w(title description default examples deprecated readOnly writeOnly)
+
   # Makes a schema accept null, preferring the compact `"type": [..., "null"]`
-  # form over an `anyOf` wrapper. `enum` validates independently of `type`, so
-  # null is appended there too.
+  # form over an `anyOf` wrapper. An enum is wrapped instead: Anthropic's structured
+  # output refuses an enum whose `type` is a list, even with null among its values.
+  defp make_nullable(%{"enum" => enum} = schema) when is_list(enum) do
+    if nil in enum, do: schema, else: wrap_nullable(schema)
+  end
+
   defp make_nullable(%{"type" => type} = schema) when is_binary(type) or is_list(type) do
     types = List.wrap(type)
 
     if "null" in types do
       schema
     else
-      schema
-      |> Map.put("type", types ++ ["null"])
-      |> then(fn s ->
-        case s["enum"] do
-          enum when is_list(enum) -> Map.put(s, "enum", enum ++ [nil])
-          _ -> s
-        end
-      end)
+      Map.put(schema, "type", types ++ ["null"])
     end
   end
 
-  defp make_nullable(schema), do: %{"anyOf" => [%{"type" => "null"}, schema]}
+  defp make_nullable(schema), do: wrap_nullable(schema)
+
+  # Annotations stay on the wrapper so they still describe the property, rather
+  # than being buried in the non-null branch.
+  defp wrap_nullable(schema) do
+    {annotations, inner} = Map.split(schema, @annotation_keywords)
+    Map.put(annotations, "anyOf", [%{"type" => "null"}, inner])
+  end
 
   # Recursively removes `additionalProperties` from a schema map.
   defp strip_additional_properties(schema) when is_map(schema) do
@@ -307,26 +313,6 @@ defmodule AshAi.Tool.Schema do
   end
 
   defp strip_additional_properties(schema), do: schema
-
-  @all_result_types [:run_query, :count, :exists, :aggregate]
-
-  # `action_parameters` may contain a `result_type: [...]` entry restricting which
-  # result types are offered. `:run_query` is always included.
-  defp extract_result_types(nil), do: {@all_result_types, nil}
-
-  defp extract_result_types(action_parameters) do
-    case List.keyfind(action_parameters, :result_type, 0) do
-      {:result_type, types} ->
-        {Enum.uniq([:run_query | types]),
-         Enum.map(action_parameters, fn
-           {:result_type, _types} -> :result_type
-           other -> other
-         end)}
-
-      nil ->
-        {@all_result_types, action_parameters}
-    end
-  end
 
   defp add_action_specific_properties(properties, resource, action, action_parameters, opts)
 
@@ -347,7 +333,9 @@ defmodule AshAi.Tool.Schema do
 
       [] ->
         strict? = Keyword.get(opts, :strict?, true)
-        {allowed_result_types, action_parameters} = extract_result_types(action_parameters)
+
+        {allowed_result_types, action_parameters} =
+          AshAi.Tool.normalize_action_parameters(action_parameters)
 
         read_query_properties(
           properties,

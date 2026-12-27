@@ -31,7 +31,7 @@ if Code.ensure_loaded?(ReqLLM) do
     """
     def build(%AshAi.Tool{} = tool_def, opts \\ []) do
       name = to_string(tool_def.name)
-      strict? = Keyword.get(opts, :strict, true)
+      strict? = Keyword.get(opts, :strict, false)
 
       description = AshAi.Tools.description(tool_def)
 
@@ -68,14 +68,10 @@ if Code.ensure_loaded?(ReqLLM) do
 
         result = Execution.run(tool_def, arguments, context)
 
-        if on_end = callbacks[:on_tool_end] do
-          on_end.(%ToolEndEvent{
-            tool_name: tool_name,
-            result: result
-          })
-        end
-
-        result
+        ToolEndEvent.apply_callback(callbacks[:on_tool_end], %ToolEndEvent{
+          tool_name: tool_name,
+          result: result
+        })
       end
     end
   end
