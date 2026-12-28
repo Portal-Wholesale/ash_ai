@@ -26,7 +26,8 @@ defmodule AshAi.Tool.Execution do
       :sortable_fields,
       :aggregatable_fields,
       encode?: true,
-      load_strict?: false
+      load_strict?: false,
+      include_nil_values?: false
     ]
   end
 
@@ -49,6 +50,7 @@ defmodule AshAi.Tool.Execution do
           load_strict?: load_strict?,
           select: select,
           identity: identity,
+          identity_input: identity_input,
           get_by: get_by,
           read_action: read_action,
           arguments: tool_arguments,
@@ -82,8 +84,11 @@ defmodule AshAi.Tool.Execution do
         filterable_fields: tool.filterable_fields,
         sortable_fields: tool.sortable_fields,
         aggregatable_fields: tool.aggregatable_fields,
-        encode?: Keyword.get(run_opts, :encode?, true)
+        encode?: Keyword.get(run_opts, :encode?, true),
+        include_nil_values?: Map.get(tool, :include_nil_values?, false)
       }
+
+      identity = {identity, identity_input || []}
 
       try do
         validate_inputs!(resource, client_input, action, tool_arguments)
@@ -124,8 +129,11 @@ defmodule AshAi.Tool.Execution do
     ]
   end
 
-  defp serialize_opts(%Context{select: nil} = ctx), do: [load: ctx.load]
-  defp serialize_opts(ctx), do: [load: ctx.load, select: ctx.select]
+  defp serialize_opts(%Context{select: nil} = ctx),
+    do: [load: ctx.load, include_nil_values?: ctx.include_nil_values?]
+
+  defp serialize_opts(ctx),
+    do: [load: ctx.load, select: ctx.select, include_nil_values?: ctx.include_nil_values?]
 
   defp run_read(resource, action, arguments, input, opts, nil, ctx) do
     ensure_allowed_fields!(ctx.filterable_fields, filter_fields(arguments["filter"]), "filter on")
@@ -639,7 +647,8 @@ defmodule AshAi.Tool.Execution do
           action.returns,
           action.constraints,
           ctx.domain,
-          load: ctx.load
+          load: ctx.load,
+          include_nil_values?: ctx.include_nil_values?
         )
         |> encode_result(ctx)
       else
@@ -652,13 +661,13 @@ defmodule AshAi.Tool.Execution do
   defp encode_result(result, %Context{encode?: true}), do: Jason.encode!(result)
   defp encode_result(result, %Context{encode?: false}), do: result
 
-  defp identity_filter(false, _resource, _arguments), do: nil
+  defp identity_filter({false, _identity_input}, _resource, _arguments), do: nil
 
-  defp identity_filter(nil, resource, arguments) do
+  defp identity_filter({nil, identity_input}, resource, arguments) do
     resource
-    |> AshAi.Tool.identity_keys(nil)
-    |> Enum.reduce(nil, fn key, expr ->
-      value = identity_value(resource, key, arguments)
+    |> AshAi.Tool.identity_inputs(nil, identity_input)
+    |> Enum.reduce(nil, fn {key, name}, expr ->
+      value = identity_value(resource, key, name, arguments)
 
       if expr do
         Ash.Expr.expr(^expr and ^Ash.Expr.ref(key) == ^value)
@@ -668,18 +677,23 @@ defmodule AshAi.Tool.Execution do
     end)
   end
 
-  defp identity_filter(identity, resource, arguments) do
+  defp identity_filter({identity, identity_input}, resource, arguments) do
     resource
-    |> AshAi.Tool.identity_keys(identity)
-    |> Enum.map(fn key ->
-      {key, identity_value(resource, key, arguments)}
+    |> AshAi.Tool.identity_inputs(identity, identity_input)
+    |> Enum.map(fn {key, name} ->
+      {key, identity_value(resource, key, name, arguments)}
     end)
   end
 
-  defp identity_value(resource, key, arguments) do
-    case Map.get(arguments, to_string(key)) do
-      nil -> throw({:tool_error, "Missing required identity argument: #{key}"})
-      value -> cast_lookup_value!(resource, key, value, "identity")
+  # The value arrives under the key's input name (`identity_input`), and is cast
+  # and filtered as the attribute it addresses.
+  defp identity_value(resource, key, name, arguments) do
+    case Map.get(arguments, to_string(name)) do
+      nil ->
+        throw({:tool_error, "Missing required identity argument: #{name}"})
+
+      value ->
+        cast_lookup_value!(resource, key, value, "identity", name)
     end
   end
 
@@ -696,7 +710,7 @@ defmodule AshAi.Tool.Execution do
 
   # Values arrive as JSON primitives, so they are cast to the field's type before
   # filtering. Mirrors what `Ash.CodeInterface` does for `get_by` code interfaces.
-  defp cast_lookup_value!(resource, field_name, value, label) do
+  defp cast_lookup_value!(resource, field_name, value, label, input_name \\ nil) do
     {type, constraints} = lookup_field_type(resource, field_name)
 
     with {:ok, casted} <- Ash.Type.cast_input(type, value, constraints),
@@ -706,7 +720,7 @@ defmodule AshAi.Tool.Execution do
       _ ->
         throw(
           {:tool_error,
-           "Invalid value for #{label} argument #{field_name}: #{truncate(Jason.encode!(value))}"}
+           "Invalid value for #{label} argument #{input_name || field_name}: #{truncate(Jason.encode!(value))}"}
         )
     end
   end

@@ -31,6 +31,7 @@ defmodule AshAi.Tool.Schema do
     for_action(domain, resource, action, action_parameters, tool_arguments,
       strict?: strict?,
       identity: identity,
+      identity_input: Map.get(tool, :identity_input, []),
       get_by: get_by,
       full_filter_schema?: Map.get(tool, :full_filter_schema?, false),
       top_level_arguments?: Map.get(tool, :top_level_arguments?, false),
@@ -63,14 +64,18 @@ defmodule AshAi.Tool.Schema do
         []
       end
 
-    # Mirror `AshAi.Tool.Execution.identity_filter/3`: address records by the
-    # configured identity (or the primary key by default, or nothing when `false`).
-    identity_keys =
+    # Mirror `AshAi.Tool.Execution.identity_filter/4`: address records by the
+    # configured identity (or the primary key by default, or nothing when `false`),
+    # each key under its `identity_input` name.
+    identity_inputs =
       if action.type in [:update, :destroy] do
-        AshAi.Tool.identity_keys(resource, identity)
+        AshAi.Tool.identity_inputs(resource, identity, Keyword.get(opts, :identity_input, []))
       else
         []
       end
+
+    identity_keys = Enum.map(identity_inputs, &elem(&1, 0))
+    identity_names = Enum.map(identity_inputs, &elem(&1, 1))
 
     accepted_attributes =
       if action.type in [:action, :read] do
@@ -152,7 +157,7 @@ defmodule AshAi.Tool.Schema do
     {properties, fields_description} =
       add_action_specific_properties(props_with_input, resource, action, action_parameters,
         strict?: strict?,
-        identity_keys: identity_keys,
+        identity_inputs: identity_inputs,
         get_by_fields: get_by_fields,
         full_filter_schema?: Keyword.get(opts, :full_filter_schema?, false),
         compact_field_list?: Keyword.get(opts, :compact_field_list?, false),
@@ -164,7 +169,7 @@ defmodule AshAi.Tool.Schema do
     %{
       type: :object,
       properties: properties,
-      required: required_props ++ Enum.map(get_by_fields, & &1.name) ++ identity_keys,
+      required: required_props ++ Enum.map(get_by_fields, & &1.name) ++ identity_names,
       additionalProperties: false
     }
     |> then(fn schema ->
@@ -371,13 +376,13 @@ defmodule AshAi.Tool.Schema do
        when type in [:update, :destroy] do
     identity_properties =
       opts
-      |> Keyword.get(:identity_keys, [])
-      |> Map.new(fn key ->
+      |> Keyword.get(:identity_inputs, [])
+      |> Map.new(fn {key, name} ->
         value =
           Ash.Resource.Info.attribute(resource, key)
           |> AshAi.OpenApi.resource_write_attribute_type(resource, type)
 
-        {key, value}
+        {name, value}
       end)
 
     {Map.merge(properties, identity_properties), nil}

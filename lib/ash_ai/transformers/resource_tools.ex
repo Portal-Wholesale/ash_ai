@@ -60,6 +60,7 @@ defmodule AshAi.Transformers.ResourceTools do
     |> Enum.each(fn tool ->
       validate_get_by!(tool, dsl_state, module, resource_dsl?)
       validate_read_action!(tool, dsl_state, module, resource_dsl?)
+      validate_identity_input!(tool, dsl_state, module, resource_dsl?)
       validate_query_fields!(tool, dsl_state, module, resource_dsl?)
       validate_output_schema!(tool, dsl_state, module, resource_dsl?)
     end)
@@ -193,6 +194,43 @@ defmodule AshAi.Transformers.ResourceTools do
       _ ->
         :ok
     end
+  end
+
+  defp validate_identity_input!(%{identity_input: empty}, _dsl_state, _module, _resource_dsl?)
+       when empty in [nil, []],
+       do: :ok
+
+  defp validate_identity_input!(tool, dsl_state, module, resource_dsl?) do
+    case fetch_action(tool, dsl_state, resource_dsl?) do
+      %{type: type} when type in [:update, :destroy] ->
+        source = if resource_dsl?, do: dsl_state, else: tool.resource
+
+        try do
+          AshAi.Tool.identity_inputs(source, tool.identity, tool.identity_input)
+        rescue
+          error in ArgumentError ->
+            raise_identity_input_error!(tool, module, Exception.message(error))
+        end
+
+      %{} ->
+        raise_identity_input_error!(
+          tool,
+          module,
+          "`identity_input` can only be used with update and destroy tools."
+        )
+
+      # A missing action is reported elsewhere, and domain-level tools whose resource
+      # isn't compiled yet are checked when the tool's schema is built
+      _ ->
+        :ok
+    end
+  end
+
+  defp raise_identity_input_error!(tool, module, message) do
+    raise Spark.Error.DslError,
+      module: module,
+      path: [:tools, tool.name, :identity_input],
+      message: message
   end
 
   defp raise_read_action_error!(tool, module, message) do
