@@ -95,6 +95,27 @@ defmodule AshAi.SerializerTest do
     end
   end
 
+  defmodule BinaryResource do
+    use Ash.Resource,
+      domain: AshAi.SerializerTest.TestDomain,
+      data_layer: Ash.DataLayer.Ets
+
+    attributes do
+      uuid_v7_primary_key(:id, writable?: true)
+      attribute :name, :string, public?: true
+      attribute :digest, :binary, public?: true
+      attribute :digests, {:array, :binary}, public?: true
+
+      attribute :manifest, :map,
+        public?: true,
+        constraints: [fields: [hash: [type: :binary], label: [type: :string]]]
+    end
+
+    actions do
+      defaults [:read, create: [:name, :digest, :digests, :manifest]]
+    end
+  end
+
   defmodule FieldPolicyResource do
     use Ash.Resource,
       domain: AshAi.SerializerTest.TestDomain,
@@ -158,6 +179,7 @@ defmodule AshAi.SerializerTest do
       resource PartialSelectResource
       resource AggregateResource
       resource DecimalResource
+      resource BinaryResource
       resource FieldPolicyResource
       resource NestedFieldPolicyResource
     end
@@ -167,6 +189,7 @@ defmodule AshAi.SerializerTest do
       tool :read_partial_select, PartialSelectResource, :read_name_only
       tool :read_aggregate_resources, AggregateResource, :read
       tool :read_decimal_resources, DecimalResource, :read
+      tool :read_binary_resources, BinaryResource, :read
       tool :read_field_policy_resources, FieldPolicyResource, :read
       tool :read_nested_field_policy_resources, NestedFieldPolicyResource, :read, load: [:user]
     end
@@ -361,6 +384,45 @@ defmodule AshAi.SerializerTest do
       assert by_name["zero"] == "0.000000000"
       assert by_name["small"] == "0.0000001"
       assert by_name["plain"] == "12.50"
+    end
+  end
+
+  describe "Tools.execute with binary attributes" do
+    # `Jason` refuses bytes that are not valid UTF-8, so a record holding a
+    # digest failed the whole tool call before binaries were written as hex.
+    test "writes binaries as lowercase hex, in arrays and map fields too" do
+      digest = :crypto.hash(:sha256, "release")
+      other = <<0, 255, 16>>
+
+      BinaryResource
+      |> Ash.Changeset.for_create(:create, %{
+        name: "digests",
+        digest: digest,
+        digests: [digest, other],
+        manifest: %{hash: other, label: "plain"}
+      })
+      |> Ash.create!()
+
+      BinaryResource
+      |> Ash.Changeset.for_create(:create, %{name: "empty"})
+      |> Ash.create!()
+
+      [tool] = AshAi.exposed_tools(actions: [{BinaryResource, [:read]}])
+
+      assert {:ok, json, _result} = AshAi.Tools.execute(tool, %{}, %{})
+
+      by_name =
+        json
+        |> Jason.decode!()
+        |> Map.fetch!("results")
+        |> Map.new(&{&1["name"], &1})
+
+      hex = Base.encode16(digest, case: :lower)
+
+      assert by_name["digests"]["digest"] == hex
+      assert by_name["digests"]["digests"] == [hex, "00ff10"]
+      assert by_name["digests"]["manifest"] == %{"hash" => "00ff10", "label" => "plain"}
+      refute Map.has_key?(by_name["empty"], "digest")
     end
   end
 end

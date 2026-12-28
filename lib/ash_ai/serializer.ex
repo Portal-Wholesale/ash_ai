@@ -70,6 +70,13 @@ defmodule AshAi.Serializer do
     serialize_fields(value, constraints, domain, opts)
   end
 
+  # Raw bytes (digests, keys) are not valid JSON strings, so `Jason` refuses
+  # them. Write them as lowercase hex, the usual notation for a digest.
+  defp serialize_typed_value(value, Ash.Type.Binary, _constraints, _domain, _opts)
+       when is_binary(value) do
+    Base.encode16(value, case: :lower)
+  end
+
   # `Duration` has no JSON encoding; ISO 8601 is what `Ash.Type.Duration` casts from.
   defp serialize_typed_value(%Duration{} = value, Ash.Type.Duration, _constraints, _domain, _opts) do
     Duration.to_iso8601(value)
