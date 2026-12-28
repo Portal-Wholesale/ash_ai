@@ -95,6 +95,10 @@ defmodule AshAi.SerializerTest do
     end
   end
 
+  defmodule Digest do
+    use Ash.Type.NewType, subtype_of: :binary
+  end
+
   defmodule BinaryResource do
     use Ash.Resource,
       domain: AshAi.SerializerTest.TestDomain,
@@ -105,6 +109,7 @@ defmodule AshAi.SerializerTest do
       attribute :name, :string, public?: true
       attribute :digest, :binary, public?: true
       attribute :digests, {:array, :binary}, public?: true
+      attribute :named_digest, AshAi.SerializerTest.Digest, public?: true
 
       attribute :manifest, :map,
         public?: true,
@@ -112,7 +117,12 @@ defmodule AshAi.SerializerTest do
     end
 
     actions do
-      defaults [:read, create: [:name, :digest, :digests, :manifest]]
+      defaults [:read, create: [:name, :digest, :digests, :named_digest, :manifest]]
+
+      action :digest_of, :binary do
+        argument :text, :string, allow_nil?: false
+        run fn input, _context -> {:ok, :crypto.hash(:sha256, input.arguments.text)} end
+      end
     end
   end
 
@@ -190,6 +200,7 @@ defmodule AshAi.SerializerTest do
       tool :read_aggregate_resources, AggregateResource, :read
       tool :read_decimal_resources, DecimalResource, :read
       tool :read_binary_resources, BinaryResource, :read
+      tool :digest_of, BinaryResource, :digest_of
       tool :read_field_policy_resources, FieldPolicyResource, :read
       tool :read_nested_field_policy_resources, NestedFieldPolicyResource, :read, load: [:user]
     end
@@ -423,6 +434,36 @@ defmodule AshAi.SerializerTest do
       assert by_name["digests"]["digests"] == [hex, "00ff10"]
       assert by_name["digests"]["manifest"] == %{"hash" => "00ff10", "label" => "plain"}
       refute Map.has_key?(by_name["empty"], "digest")
+    end
+
+    # Bytes that happen to be valid UTF-8 would encode as text; a binary is
+    # still bytes, so it is hex whatever its content.
+    test "writes UTF-8-valid binaries and NewTypes over :binary as hex too" do
+      BinaryResource
+      |> Ash.Changeset.for_create(:create, %{
+        name: "text",
+        digest: "abc",
+        named_digest: <<0, 1, 2>>
+      })
+      |> Ash.create!()
+
+      [tool] = AshAi.exposed_tools(actions: [{BinaryResource, [:read]}])
+      assert {:ok, json, _result} = AshAi.Tools.execute(tool, %{}, %{})
+
+      [record] =
+        json |> Jason.decode!() |> Map.fetch!("results") |> Enum.filter(&(&1["name"] == "text"))
+
+      assert record["digest"] == "616263"
+      assert record["named_digest"] == "000102"
+    end
+
+    test "writes a generic action's :binary result as hex" do
+      [tool] = AshAi.exposed_tools(actions: [{BinaryResource, [:digest_of]}])
+
+      assert {:ok, json, _result} =
+               AshAi.Tools.execute(tool, %{"input" => %{"text" => "release"}}, %{})
+
+      assert Jason.decode!(json) == Base.encode16(:crypto.hash(:sha256, "release"), case: :lower)
     end
   end
 end
